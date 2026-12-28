@@ -4,6 +4,11 @@ import os
 import shap
 import numpy as np
 
+try:
+    from src.preprocessing import build_features
+except ModuleNotFoundError:  # run as a script from src/
+    from preprocessing import build_features
+
 MODEL_PATH  = os.path.join(os.path.dirname(__file__), "..", "models", "churn_pipeline.pkl")
 THRESH_PATH = os.path.join(os.path.dirname(__file__), "..", "models", "best_threshold.pkl")
 
@@ -16,7 +21,6 @@ def predict_churn(user_input: dict) -> dict:
     Predicts churn probability for a single customer.
 
     Reasoning:
-    - Feature engineering must exactly match train.py
     - shap.TreeExplainer used instead of shap.Explainer because:
         shap.Explainer with a single-row background returns all zeros.
         TreeExplainer works directly on the XGBoost booster internals
@@ -29,28 +33,18 @@ def predict_churn(user_input: dict) -> dict:
     total_charges   = float(user_input["TotalCharges"])
     monthly_charges = float(user_input["MonthlyCharges"])
 
-    # Feature engineering — must match train.py exactly
-    avg_monthly_spend = total_charges / (tenure + 1)
-
-    if tenure <= 12:   tenure_group = "New"
-    elif tenure <= 24: tenure_group = "Growing"
-    elif tenure <= 48: tenure_group = "Mature"
-    else:              tenure_group = "Loyal"
-
-    df = pd.DataFrame([{
+    df = build_features(pd.DataFrame([{
         "Tenure Months":     tenure,
         "Monthly Charges":   monthly_charges,
         "Total Charges":     total_charges,
-        "Avg Monthly Spend": avg_monthly_spend,
-        "Contract":          str(user_input["Contract"]),
-        "Internet Service":  str(user_input["InternetService"]),
-        "Payment Method":    str(user_input["PaymentMethod"]),
-        "Tenure Group":      tenure_group,
-        "Senior Citizen":    str(user_input["SeniorCitizen"]),
-        "Dependents":        str(user_input["Dependents"]),
-        "Tech Support":      str(user_input["TechSupport"]),
-        "Online Security":   str(user_input["OnlineSecurity"]),
-    }])
+        "Contract":          user_input["Contract"],
+        "Internet Service":  user_input["InternetService"],
+        "Payment Method":    user_input["PaymentMethod"],
+        "Senior Citizen":    user_input["SeniorCitizen"],
+        "Dependents":        user_input["Dependents"],
+        "Tech Support":      user_input["TechSupport"],
+        "Online Security":   user_input["OnlineSecurity"],
+    }]))
 
     # Prediction
     prob       = pipeline.predict_proba(df)[0][1]

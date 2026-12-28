@@ -3,7 +3,9 @@ import numpy as np
 import os
 import joblib
 
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate, GridSearchCV
+from sklearn.model_selection import (
+    train_test_split, StratifiedKFold, cross_validate, cross_val_predict, GridSearchCV
+)
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
@@ -17,6 +19,8 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import SVC
 from xgboost import XGBClassifier
+
+from preprocessing import CATEGORICAL_COLS, NUMERICAL_COLS, build_features
 
 # =========================
 # PATHS
@@ -35,34 +39,10 @@ df["Churn"] = df["Churn Label"].map({"Yes": 1, "No": 0})
 df = df.dropna(subset=["Churn"])
 
 # =========================
-# FEATURE ENGINEERING
-# =========================
-df["Total Charges"] = pd.to_numeric(df["Total Charges"], errors="coerce").fillna(0)
-df["Avg Monthly Spend"] = df["Total Charges"] / (df["Tenure Months"] + 1)
-df["Tenure Group"] = df["Tenure Months"].apply(
-    lambda x: "New" if x <= 12 else "Growing" if x <= 24 else "Mature" if x <= 48 else "Loyal"
-)
-
-# =========================
 # FEATURES
 # =========================
-numerical_cols   = ["Tenure Months", "Monthly Charges", "Total Charges", "Avg Monthly Spend"]
-categorical_cols = [
-    "Contract", "Internet Service", "Payment Method",
-    "Tenure Group", "Senior Citizen", "Dependents",
-    "Tech Support", "Online Security"
-]
-
-X = df[numerical_cols + categorical_cols].copy()
+X = build_features(df)
 y = df["Churn"]
-
-for col in X.columns:
-    if hasattr(X[col], "cat"):
-        X[col] = X[col].astype(str).fillna("Unknown")
-    elif X[col].dtype == "object":
-        X[col] = X[col].fillna("Unknown")
-    else:
-        X[col] = X[col].fillna(0)
 
 # =========================
 # SPLIT
@@ -75,8 +55,8 @@ X_train, X_test, y_train, y_test = train_test_split(
 # PREPROCESSOR
 # =========================
 preprocessor = ColumnTransformer(transformers=[
-    ("num", StandardScaler(), numerical_cols),
-    ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), categorical_cols),
+    ("num", StandardScaler(), NUMERICAL_COLS),
+    ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), CATEGORICAL_COLS),
 ])
 
 scale_pos_weight = (y_train == 0).sum() / (y_train == 1).sum()
@@ -149,22 +129,20 @@ print("\n" + "=" * 65)
 print(f"{'Model':<22} {'Accuracy':>9} {'F1':>8} {'ROC-AUC':>9} {'PR-AUC':>8}")
 print("=" * 65)
 
+# Models are compared by cross-validation on the training set, so that the test
+# set plays no part in choosing one.
+selection_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 comparison_results = {}
 for name, clf in models.items():
     pipe = Pipeline(steps=[("preprocessor", preprocessor), ("classifier", clf)])
-    pipe.fit(X_train, y_train)
-    y_proba = pipe.predict_proba(X_test)[:, 1]
-    y_pred  = (y_proba >= 0.5).astype(int)
-
-    acc    = (y_pred == y_test).mean()
-    f1     = f1_score(y_test, y_pred)
-    roc    = roc_auc_score(y_test, y_proba)
-    pr     = average_precision_score(y_test, y_proba)
-
-    comparison_results[name] = {
-        "accuracy": acc, "f1": f1, "roc_auc": roc, "pr_auc": pr
-    }
-    print(f"  {name:<20} {acc:>9.4f} {f1:>8.4f} {roc:>9.4f} {pr:>8.4f}")
+    scores = cross_validate(
+        pipe, X_train, y_train, cv=selection_cv,
+        scoring={"accuracy": "accuracy", "f1": "f1", "roc_auc": "roc_auc", "pr_auc": "average_precision"},
+    )
+    result = {m: scores[f"test_{m}"].mean() for m in ("accuracy", "f1", "roc_auc", "pr_auc")}
+    comparison_results[name] = result
+    print(f"  {name:<20} {result['accuracy']:>9.4f} {result['f1']:>8.4f} "
+          f"{result['roc_auc']:>9.4f} {result['pr_auc']:>8.4f}")
 
 print("=" * 65)
 
@@ -214,9 +192,14 @@ y_proba = pipeline.predict_proba(X_test)[:, 1]
 # the literature gap: "evaluation focused on accuracy with no
 # regard for recall or F1".
 # =========================
-precisions, recalls, thresholds = precision_recall_curve(y_test, y_proba)
+# The threshold comes from out-of-fold predictions on the training set. Choosing
+# it on the test set would make the final scores look better than they are.
+oof_proba = cross_val_predict(
+    pipeline, X_train, y_train, cv=selection_cv, method="predict_proba"
+)[:, 1]
+precisions, recalls, thresholds = precision_recall_curve(y_train, oof_proba)
 f1_scores      = 2 * (precisions * recalls) / (precisions + recalls + 1e-8)
-best_idx       = np.argmax(f1_scores)
+best_idx       = np.argmax(f1_scores[:-1])  # the last point has no threshold
 best_threshold = thresholds[best_idx]
 
 print(f"\n🎯 Optimal Threshold (PR Curve max F1): {best_threshold:.4f}")
@@ -228,11 +211,11 @@ print(f"   F1        : {f1_scores[best_idx]:.4f}")
 print(f"\n📋 Threshold Scan:")
 from sklearn.metrics import recall_score, precision_score
 for t in [0.3, 0.4, 0.5, 0.6]:
-    yp = (y_proba >= t).astype(int)
-    print(f"  t={t}  Accuracy={(yp==y_test).mean():.4f}  "
-          f"Recall={recall_score(y_test,yp):.4f}  "
-          f"Precision={precision_score(y_test,yp):.4f}  "
-          f"F1={f1_score(y_test,yp):.4f}")
+    yp = (oof_proba >= t).astype(int)
+    print(f"  t={t}  Accuracy={(yp==y_train).mean():.4f}  "
+          f"Recall={recall_score(y_train,yp):.4f}  "
+          f"Precision={precision_score(y_train,yp):.4f}  "
+          f"F1={f1_score(y_train,yp):.4f}")
 
 # =========================
 # STEP 6 — FINAL EVALUATION
